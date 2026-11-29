@@ -1,12 +1,19 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import handler from './functions/chat';
+import handler, { issueRenewToken, parseSignedUrl, RENEW_WINDOW_DAYS, verifyRenewToken } from './functions/chat';
+
+const CONV = 'a'.repeat(24);
+const SIG = 'b'.repeat(64);
+const SIG2 = 'c'.repeat(64);
+const signed = (id: string, sig: string, exp: number) => `https://backend-frontend.example/chat/${id}?signature=${sig}&expiresAt=${exp}`;
 
 const ENV = {
   CHAT_API_BASE: 'https://chat-api.example',
   CHAT_API_KEY: 'test-key',
   CHAT_API_SECRET: 'test-secret-value',
   CHAT_FRONTEND_BASE: 'https://chat-ui.example',
+  // Unset on purpose (a local .env.local may define it): the tests use the fallback derived from the API secret.
+  CHAT_RENEW_SECRET: '',
 };
 
 const validCreate = {
@@ -106,28 +113,38 @@ describe('chat function', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('creates the chat when the backend is awake and rewrites the guest URL', async () => {
+  it('creates the chat with a random externalId and a 24 h link, and returns renewable credentials', async () => {
     fetchMock
       .mockResolvedValueOnce(new Response('not found', { status: 404 }))
-      .mockResolvedValueOnce(
-        jsonResponse(200, { success: true, data: { guestUrl: 'https://chat-api.example/guest/chat?token=abc123' } }),
-      );
+      .mockResolvedValueOnce(jsonResponse(201, { success: true, data: { signedUrl: signed(CONV, SIG, 9_999_999) } }));
     const response = await handler(request(validCreate));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
+    const body = await response.json();
+    expect(body).toMatchObject({
       status: 'created',
-      guestUrl: 'https://chat-ui.example/guest/chat?token=abc123',
-      token: 'abc123',
+      chat: {
+        conversationId: CONV,
+        signature: SIG,
+        expiresAt: 9_999_999,
+        guestUrl: `https://chat-ui.example/chat/${CONV}?signature=${SIG}&expiresAt=9999999`,
+      },
     });
+    expect(body.chat.renewToken).toMatch(/^\d+\.[\w-]+$/);
     const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(url).toBe('https://chat-api.example/external/v1/chats');
+    expect(url).toBe('https://chat-api.example/api/public/chat/conversation');
     expect(init.headers).toMatchObject({ 'X-API-Key': 'test-key', 'X-API-Secret': 'test-secret-value' });
-    expect(JSON.parse(init.body as string)).toEqual({
-      subject: 'Job opportunity: Asha Menon',
-      threadTitle: 'We have a backend role open.',
-      externalName: 'Asha Menon',
-      externalEmail: 'asha@example.com',
-    });
+    const sent = JSON.parse(init.body as string);
+    expect(sent).toMatchObject({ name: 'Asha Menon', email: 'asha@example.com', expiryMinutes: 24 * 60 });
+    expect(sent.externalId).toMatch(/^[\w-]{16,64}$/);
+  });
+
+  it('uses a different externalId for every chat, so an email never finds an old one', async () => {
+    const ok = () => jsonResponse(201, { success: true, data: { signedUrl: signed(CONV, SIG, 1) } });
+    fetchMock.mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(ok()).mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(ok());
+    await handler(request(validCreate));
+    await handler(request(validCreate));
+    const ids = [1, 3].map((i) => JSON.parse((fetchMock.mock.calls[i] as [string, RequestInit])[1].body as string).externalId);
+    expect(ids[0]).not.toBe(ids[1]);
   });
 
   it('treats an upstream failure as "warming" so the queue tries again later', async () => {
@@ -139,13 +156,75 @@ describe('chat function', () => {
     expect((await response.json()).status).toBe('warming');
   });
 
-  it('sends the first message with the guest token', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: true }));
-    const response = await handler(request({ action: 'message', token: 'abc123', text: 'Hire Me Request' }));
+  it('sends the first message as the guest with the signed link', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(201, { success: true }));
+    const chat = { conversationId: CONV, signature: SIG, expiresAt: 123, renewToken: 'x.y' };
+    const response = await handler(request({ action: 'message', chat, text: 'Hire Me Request' }));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: 'sent' });
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('https://chat-api.example/public/service-chat/message');
-    expect(JSON.parse(init.body as string)).toEqual({ token: 'abc123', text: 'Hire Me Request' });
+    expect(url).toBe(`https://chat-api.example/api/public/chat/conversation/${CONV}/messages?signature=${SIG}&expiresAt=123`);
+    expect(JSON.parse(init.body as string)).toEqual({ contentType: 'text', text: 'Hire Me Request' });
+  });
+
+  it('tells the queue to renew when the link has expired', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { success: false, code: 'INVALID_SIGNATURE' }));
+    const chat = { conversationId: CONV, signature: SIG, expiresAt: 123, renewToken: 'x.y' };
+    const response = await handler(request({ action: 'message', chat, text: 'Hi' }));
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ status: 'link_expired' });
+  });
+
+  describe('renew', () => {
+    const renewSecret = `renew:${ENV.CHAT_API_SECRET}`;
+    const chatWith = (renewToken: string) => ({ conversationId: CONV, signature: SIG, expiresAt: 1, renewToken });
+
+    it('issues a fresh link and a fresh renew token for a valid token', async () => {
+      fetchMock
+        .mockResolvedValueOnce(new Response(''))
+        .mockResolvedValueOnce(jsonResponse(200, { success: true, data: { signedUrl: signed(CONV, SIG2, 5_000) } }));
+      const response = await handler(request({ action: 'renew', chat: chatWith(issueRenewToken(renewSecret, CONV, Date.now() - 1000)) }));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: 'renewed', chat: { conversationId: CONV, signature: SIG2, expiresAt: 5_000 } });
+      const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(url).toBe('https://chat-api.example/api/public/chat/conversation/signed-url');
+      expect(JSON.parse(init.body as string)).toEqual({ conversationId: CONV, expiryMinutes: 24 * 60 });
+    });
+
+    it('refuses a forged token without calling the backend', async () => {
+      const response = await handler(request({ action: 'renew', chat: chatWith(`${Date.now()}.forged`) }));
+      expect(response.status).toBe(410);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses a token signed for another conversation', async () => {
+      const response = await handler(request({ action: 'renew', chat: chatWith(issueRenewToken(renewSecret, 'f'.repeat(24))) }));
+      expect(response.status).toBe(410);
+    });
+
+    it('refuses a token older than the 30-day renew window', async () => {
+      const old = Date.now() - (RENEW_WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000;
+      const response = await handler(request({ action: 'renew', chat: chatWith(issueRenewToken(renewSecret, CONV, old)) }));
+      expect(response.status).toBe(410);
+    });
+
+    it('answers "expired" when the conversation is gone on the backend', async () => {
+      fetchMock.mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(jsonResponse(404, { success: false }));
+      const response = await handler(request({ action: 'renew', chat: chatWith(issueRenewToken(renewSecret, CONV)) }));
+      expect(response.status).toBe(410);
+    });
+  });
+
+  it('verifyRenewToken accepts its own token and rejects tampering', () => {
+    const token = issueRenewToken('s', CONV, 1_000);
+    expect(verifyRenewToken('s', CONV, token, 2_000)).toBe(true);
+    expect(verifyRenewToken('other-secret', CONV, token, 2_000)).toBe(false);
+    expect(verifyRenewToken('s', CONV, token.replace(/^1000/, '1001'), 2_000)).toBe(false);
+  });
+
+  it('parseSignedUrl reads the backend link and rejects anything else', () => {
+    expect(parseSignedUrl(signed(CONV, SIG, 42))).toEqual({ conversationId: CONV, signature: SIG, expiresAt: 42 });
+    expect(parseSignedUrl('https://x.example/chat/not-an-id?signature=abc&expiresAt=1')).toBeNull();
+    expect(parseSignedUrl(42)).toBeNull();
   });
 });

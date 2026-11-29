@@ -32,7 +32,7 @@
     "honeypot": "Leave this field empty",
     "submit": "Send message",
     "sending": "Saving…",
-    "privacy": "Your message stays in this browser until it reaches me, then for five days so you can come back to the conversation."
+    "privacy": "Your message stays in this browser until it reaches me, then for 30 days after you last open it, so you can come back to the conversation."
   },
   "errors": {
     "nameRequired": "Enter your name.",
@@ -49,6 +49,8 @@
     "yourMessage": "Your message",
     "chatTitle": "Chat with Sudhi",
     "openChat": "Open the chat in a new tab",
+    "fullScreen": "Full screen",
+    "exitFullScreen": "Exit full screen",
     "newMessage": "Send another message",
     "emailInstead": "Email me instead",
     "linkedinInstead": "Message me on LinkedIn",
@@ -83,7 +85,7 @@
     },
     "notFound": {
       "title": "This conversation has ended",
-      "body": "Conversations are kept for five days. You can send a new message."
+      "body": "Conversations are kept for 30 days after you last open them. You can send a new message."
     },
     "emailedInstead": {
       "title": "Sent by email instead",

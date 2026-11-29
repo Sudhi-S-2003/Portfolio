@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ChatApi, CreateChatResult } from './api';
+import type { ChatApi, CreateChatResult, RenewChatResult, SendResult } from './api';
 import { ChatDb, getDb, StorageUnavailableError } from './db';
 import { buildFirstMessage } from './messages';
 import {
@@ -9,6 +9,7 @@ import {
   nextDelay,
   processDueJobs,
   purgeExpired,
+  renewConversationChat,
   type NewConversation,
 } from './queue';
 
@@ -26,22 +27,34 @@ let dbCount = 0;
 type FakeApi = ChatApi & {
   createChat: ReturnType<typeof vi.fn>;
   sendFirstMessage: ReturnType<typeof vi.fn>;
+  renewChat: ReturnType<typeof vi.fn>;
   sendEmailCopy: ReturnType<typeof vi.fn>;
 };
 
+const chat1 = {
+  conversationId: 'a'.repeat(24),
+  signature: 'b'.repeat(64),
+  expiresAt: 1_000 + 24 * 60 * 60 * 1000,
+  renewToken: '1000.mac',
+  guestUrl: 'https://chat.example/chat/aaa?signature=bbb',
+};
+const chat2 = { ...chat1, signature: 'c'.repeat(64), expiresAt: chat1.expiresAt + 60_000, renewToken: '2000.mac2' };
+
 function apiReturning(
   create: CreateChatResult,
-  send: 'sent' | 'warming' = 'sent',
+  send: SendResult = 'sent',
   email: 'sent' | 'failed' = 'sent',
+  renew: RenewChatResult = { kind: 'renewed', chat: chat2 },
 ): FakeApi {
   return {
     createChat: vi.fn(async () => create),
     sendFirstMessage: vi.fn(async () => send),
+    renewChat: vi.fn(async () => renew),
     sendEmailCopy: vi.fn(async () => email),
   };
 }
 
-const created: CreateChatResult = { kind: 'created', guestUrl: 'https://chat.example/g?token=t1', token: 't1' };
+const created: CreateChatResult = { kind: 'created', chat: chat1 };
 const warming: CreateChatResult = { kind: 'warming', retryAfterMs: 0 };
 
 async function jobsOfKind(kind: string) {
@@ -142,11 +155,10 @@ describe('processDueJobs: the chat', () => {
     const conversation = await enqueueConversation(db, sample, { now: 1_000 });
     const api = apiReturning(created);
     await processDueJobs(db, api, 1_000);
-    expect(api.sendFirstMessage).toHaveBeenCalledWith('t1', buildFirstMessage(conversation));
+    expect(api.sendFirstMessage).toHaveBeenCalledWith(chat1, buildFirstMessage(conversation));
     expect(await db.conversations.get(conversation.id)).toMatchObject({
       status: 'delivered',
-      guestUrl: 'https://chat.example/g?token=t1',
-      token: 't1',
+      chat: chat1,
       emailCopy: 'sent',
     });
     expect(await db.outbox.count()).toBe(0);
@@ -160,6 +172,36 @@ describe('processDueJobs: the chat', () => {
     const jobs = await db.outbox.toArray();
     expect(jobs).toHaveLength(1);
     expect(jobs[0]).toMatchObject({ kind: 'send-first-message', attempts: 1 });
+  });
+
+  it('renews an expired link and sends the first message with the new one', async () => {
+    const { id } = await enqueueConversation(db, sample, { now: 1_000, emailCopy: false });
+    const api = apiReturning(created);
+    api.sendFirstMessage.mockResolvedValueOnce('link_expired');
+    await processDueJobs(db, api, 1_000);
+    expect(api.renewChat).toHaveBeenCalledWith(chat1);
+    expect(api.sendFirstMessage).toHaveBeenLastCalledWith(chat2, expect.any(String));
+    expect(await db.conversations.get(id)).toMatchObject({ status: 'delivered', chat: chat2 });
+    expect(await db.outbox.count()).toBe(0);
+  });
+
+  it('drops the chat link when it can no longer be renewed', async () => {
+    const { id } = await enqueueConversation(db, sample, { now: 1_000, emailCopy: false });
+    const api = apiReturning(created, 'link_expired', 'sent', { kind: 'expired' });
+    await processDueJobs(db, api, 1_000);
+    const conversation = await db.conversations.get(id);
+    expect(conversation?.chat).toBeUndefined();
+    expect(conversation?.lastError).toBe('expired');
+    expect(await db.outbox.count()).toBe(0);
+  });
+
+  it('slides the conversation expiry forward on renewal', async () => {
+    const conversation = await enqueueConversation(db, sample, { now: 1_000, emailCopy: false });
+    await db.conversations.update(conversation.id, { chat: chat1 });
+    const later = 10 * 24 * 60 * 60 * 1000;
+    const outcome = await renewConversationChat(db, apiReturning(created), { ...conversation, chat: chat1 }, later);
+    expect(outcome).toBe('renewed');
+    expect(await db.conversations.get(conversation.id)).toMatchObject({ chat: chat2, expiresAt: later + CONVERSATION_TTL_MS });
   });
 
   it('marks the conversation failed when the server rejects it', async () => {
@@ -176,6 +218,7 @@ describe('processDueJobs: the chat', () => {
         throw new TypeError('Failed to fetch');
       }),
       sendFirstMessage: vi.fn(),
+      renewChat: vi.fn(),
       sendEmailCopy: vi.fn(),
     };
     await processDueJobs(db, api, 1_000);
@@ -188,6 +231,7 @@ describe('processDueJobs: the chat', () => {
     const api: ChatApi = {
       createChat: vi.fn(() => new Promise<CreateChatResult>((resolve) => (release = resolve))),
       sendFirstMessage: vi.fn(async () => 'sent' as const),
+      renewChat: vi.fn(),
       sendEmailCopy: vi.fn(async () => 'sent' as const),
     };
     const first = processDueJobs(db, api, 1_000);
@@ -209,6 +253,7 @@ describe('processDueJobs: the email copy', () => {
         return warming;
       }),
       sendFirstMessage: vi.fn(),
+      renewChat: vi.fn(),
       sendEmailCopy: vi.fn(async () => {
         order.push('email');
         return 'sent' as const;
@@ -248,6 +293,7 @@ describe('processDueJobs: offline and expiry', () => {
     const api: ChatApi = {
       createChat: vi.fn(async () => warming),
       sendFirstMessage: vi.fn(),
+      renewChat: vi.fn(),
       sendEmailCopy: vi.fn(async () => 'offline' as const),
     };
     let now = 0;

@@ -1,4 +1,4 @@
-import type { ChatApi, CreateChatResult } from './api';
+import type { ChatApi, CreateChatResult, RenewChatResult, SendResult } from './api';
 import { StorageUnavailableError, type ChatDb, type Conversation, type OutboxJob } from './db';
 import { setHasStoredConversation, setQueuePending } from './flags';
 import { buildFirstMessage } from './messages';
@@ -78,9 +78,9 @@ async function runCreateChat(db: ChatDb, api: ChatApi, job: OutboxJob, conversat
   }
 
   if (result.kind === 'created') {
-    const { guestUrl, token } = result;
+    const { chat } = result;
     await db.transaction('rw', db.conversations, db.outbox, async () => {
-      await db.conversations.update(conversation.id, { status: 'created', guestUrl, token, lastError: undefined });
+      await db.conversations.update(conversation.id, { status: 'created', chat, lastError: undefined });
       await db.outbox.delete(job.id!);
       await db.outbox.add({
         conversationId: conversation.id,
@@ -102,15 +102,25 @@ async function runCreateChat(db: ChatDb, api: ChatApi, job: OutboxJob, conversat
 }
 
 async function runSendFirstMessage(db: ChatDb, api: ChatApi, job: OutboxJob, conversation: Conversation, now: number) {
-  if (!conversation.token) {
+  if (!conversation.chat) {
     await db.outbox.delete(job.id!);
     return;
   }
-  let result: 'sent' | 'warming';
+  let result: SendResult;
   try {
-    result = await api.sendFirstMessage(conversation.token, buildFirstMessage(conversation));
+    result = await api.sendFirstMessage(conversation.chat, buildFirstMessage(conversation));
   } catch {
     result = 'warming';
+  }
+  if (result === 'link_expired') {
+    // The queue sat long enough (offline, closed tab) for the 24 h link to lapse: renew it and send again.
+    const renewed = await renewConversationChat(db, api, conversation, now);
+    if (renewed === 'expired') {
+      await db.outbox.delete(job.id!);
+      return;
+    }
+    await db.outbox.update(job.id!, { nextAttemptAt: renewed === 'renewed' ? now : now + nextDelay(job.attempts + 1) });
+    return;
   }
   if (result === 'sent') {
     await db.transaction('rw', db.conversations, db.outbox, async () => {
@@ -120,6 +130,35 @@ async function runSendFirstMessage(db: ChatDb, api: ChatApi, job: OutboxJob, con
   } else {
     await reschedule(db, job, now);
   }
+}
+
+/**
+ * Swap the conversation's chat link for a fresh one. Also slides the conversation's own expiry forward, so a
+ * visitor who keeps coming back keeps their chat. 'expired' means the chat can't be renewed any more; the
+ * link is dropped and the panel offers a new message (the message itself and the email copy stay).
+ */
+export async function renewConversationChat(
+  db: ChatDb,
+  api: ChatApi,
+  conversation: Conversation,
+  now = Date.now(),
+): Promise<'renewed' | 'warming' | 'expired'> {
+  if (!conversation.chat) return 'expired';
+  let result: RenewChatResult;
+  try {
+    result = await api.renewChat(conversation.chat);
+  } catch {
+    result = { kind: 'warming', retryAfterMs: 0 };
+  }
+  if (result.kind === 'renewed') {
+    await db.conversations.update(conversation.id, { chat: result.chat, expiresAt: now + CONVERSATION_TTL_MS, lastError: undefined });
+    return 'renewed';
+  }
+  if (result.kind === 'expired') {
+    await db.conversations.update(conversation.id, { chat: undefined, lastError: 'expired' });
+    return 'expired';
+  }
+  return 'warming';
 }
 
 async function runEmailCopy(db: ChatDb, api: ChatApi, job: OutboxJob, conversation: Conversation, now: number) {

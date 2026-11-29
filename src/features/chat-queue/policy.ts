@@ -14,8 +14,18 @@ export const OFFLINE_RETRY_MS = 30_000;
  * reach Sudhi. The chat keeps retrying slowly; the email copy stops (Netlify Forms failing that long is not transient).
  */
 export const MAX_ATTEMPTS_BEFORE_STALLED = RETRY_DELAYS_MS.length;
-/** Messages are kept for five days from the moment they reach Sudhi (or from sending, if they never do). */
-export const CONVERSATION_TTL_MS = 5 * 24 * 60 * 60 * 1000;
+/**
+ * A conversation is kept for 30 days from the last time it was used (sent, delivered, or its chat link renewed).
+ * It matches the Netlify function's renew window: after 30 idle days the chat link can no longer be renewed.
+ */
+export const CONVERSATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Renew the signed chat link when it has less than this left (links last 24 h). */
+export const LINK_RENEW_BEFORE_MS = 60 * 60 * 1000;
+
+/** True when the chat link is inside its renewal margin and should be refreshed before use. */
+export function needsRenewal(chat: { expiresAt: number }, now = Date.now()): boolean {
+  return chat.expiresAt - now < LINK_RENEW_BEFORE_MS;
+}
 
 /** Wait before retry number `attempts` (1-based): 5 s, 10 s, 20 s, 30 s, 60 s, then every five minutes. */
 export function nextDelay(attempts: number): number {

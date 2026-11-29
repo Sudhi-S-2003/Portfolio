@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../components/ui/Button';
 import { StatusMessage, type StatusTone } from '../../components/ui/StatusMessage';
@@ -6,6 +6,7 @@ import { SITE } from '../../data/site';
 import type { Conversation, ConversationStatus } from '../chat-queue/db';
 import { isStalled } from '../chat-queue/policy';
 import { useConversation } from '../chat-queue/useConversation';
+import { useFreshChatLink } from '../chat-queue/useFreshChatLink';
 import { mailtoLink } from './emailCopy';
 
 const TONES: Record<ConversationStatus, StatusTone> = {
@@ -32,6 +33,63 @@ function OtherWays({ conversation, withLinkedIn }: { conversation: Conversation;
 }
 
 /**
+ * The live chat, embedded, with "Full screen" and "Open in a new tab".
+ * Full screen applies to the wrapper (iframe included), so the chat keeps its
+ * session and scroll position; Esc or the button again leaves it.
+ */
+function ChatFrame({ url }: { url: string }) {
+  const { t } = useTranslation(['contact', 'common']);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [isFull, setIsFull] = useState(false);
+  const canFullscreen = typeof document !== 'undefined' && !!document.fullscreenEnabled;
+
+  useEffect(() => {
+    const onChange = () => setIsFull(document.fullscreenElement === wrapRef.current);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  const toggleFull = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void wrapRef.current?.requestFullscreen().catch(() => {});
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-1 text-sm">
+        {canFullscreen ? (
+          <button type="button" onClick={toggleFull} className="underline underline-offset-4 hover:no-underline">
+            {isFull ? t('status.exitFullScreen') : t('status.fullScreen')}
+          </button>
+        ) : null}
+        <a href={url} target="_blank" rel="noopener noreferrer">
+          {t('status.openChat')}
+          <span className="sr-only"> ({t('common:actions.opensInNewTab')})</span>
+        </a>
+      </div>
+      <div ref={wrapRef} className={isFull ? 'flex h-full w-full flex-col bg-paper' : undefined}>
+        {isFull ? (
+          <div className="flex justify-end p-2">
+            <button type="button" onClick={toggleFull} className="rounded-ui border border-line px-3 py-1.5 text-sm">
+              {t('status.exitFullScreen')}
+            </button>
+          </div>
+        ) : null}
+        <iframe
+          title={t('status.chatTitle')}
+          src={url}
+          className={isFull ? 'min-h-0 w-full flex-1 border-0' : 'h-[34rem] w-full rounded-ui border border-line bg-paper-raised'}
+          referrerPolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+          // Lets "Copy text" in the chat write to the clipboard (refused in an iframe without it).
+          allow="clipboard-write"
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
  * Move focus to the status message whenever what it says changes, so it is announced, but never pull focus
  * away from something the visitor is using (the chat, a link, a field).
  */
@@ -48,11 +106,12 @@ function useFocusOnChange(view: string) {
 export function ConversationPanel({ id, onNewMessage }: { id: string; onNewMessage: () => void }) {
   const { t } = useTranslation(['contact', 'common']);
   const { conversation, loading } = useConversation(id);
+  const linkStale = useFreshChatLink(conversation);
   const stalled = conversation ? isStalled(conversation) : false;
   const received = conversation?.status !== 'delivered' && conversation?.emailCopy === 'sent';
   const view = loading
     ? 'loading'
-    : !conversation
+    : !conversation || (conversation.lastError === 'expired' && !conversation.chat)
       ? 'notFound'
       : received
         ? 'received'
@@ -69,7 +128,8 @@ export function ConversationPanel({ id, onNewMessage }: { id: string; onNewMessa
     );
   }
 
-  if (!conversation) {
+  // Gone locally, or the chat link could no longer be renewed (30 idle days, or removed on the server).
+  if (!conversation || (conversation.lastError === 'expired' && !conversation.chat)) {
     return (
       <div className="max-w-measure space-y-5">
         <StatusMessage tone="info" title={t('status.notFound.title')} focusRef={statusRef}>
@@ -83,7 +143,8 @@ export function ConversationPanel({ id, onNewMessage }: { id: string; onNewMessa
   }
 
   const { status } = conversation;
-  const showChat = (status === 'created' || status === 'delivered') && conversation.guestUrl;
+  const chatUrl = conversation.chat?.guestUrl ?? conversation.guestUrl;
+  const showChat = (status === 'created' || status === 'delivered') && chatUrl && !linkStale;
 
   let statusMessage;
   if (received) {
@@ -133,21 +194,7 @@ export function ConversationPanel({ id, onNewMessage }: { id: string; onNewMessa
         </figure>
       ) : null}
 
-      {showChat ? (
-        <div className="space-y-2">
-          <iframe
-            title={t('status.chatTitle')}
-            src={conversation.guestUrl}
-            className="h-[34rem] w-full rounded-ui border border-line bg-paper-raised"
-            referrerPolicy="no-referrer"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-          />
-          <a href={conversation.guestUrl} target="_blank" rel="noopener noreferrer" className="text-sm">
-            {t('status.openChat')}
-            <span className="sr-only"> ({t('common:actions.opensInNewTab')})</span>
-          </a>
-        </div>
-      ) : null}
+      {showChat ? <ChatFrame url={chatUrl!} /> : null}
 
       <Button variant="quiet" onClick={onNewMessage}>
         {t('status.newMessage')}

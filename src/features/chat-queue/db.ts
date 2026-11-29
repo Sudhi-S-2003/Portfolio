@@ -26,9 +26,26 @@ export type Conversation = {
   attempts: number;
   /** The Netlify Forms email copy: a second route to Sudhi that does not depend on the chat server. */
   emailCopy: 'pending' | 'sent' | 'failed' | 'off';
+  /**
+   * The live chat on the chat service: a short-lived signed link plus the renew token that gets a fresh one.
+   * Kept in IndexedDB on this device only; see netlify/functions/chat.ts for how expiry works.
+   */
+  chat?: ChatCredentials;
+  /** Chats moved over from the old site keep their original link (they cannot be renewed). */
   guestUrl?: string;
   token?: string;
-  lastError?: 'warming' | 'rejected';
+  lastError?: 'warming' | 'rejected' | 'expired';
+};
+
+/** What the Netlify function returns for a chat; the browser only stores it and sends it back. */
+export type ChatCredentials = {
+  conversationId: string;
+  signature: string;
+  /** When the signed link stops working (ms). Renewed automatically before then. */
+  expiresAt: number;
+  renewToken: string;
+  /** The guest chat page on the chat service, signed with `signature`. */
+  guestUrl: string;
 };
 
 export type OutboxJob = {
